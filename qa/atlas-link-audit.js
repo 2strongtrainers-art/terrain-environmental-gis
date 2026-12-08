@@ -2,6 +2,8 @@ const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
 
+const INVENTORY_ONLY = process.argv.includes('--inventory-only');
+
 const ATLAS_URL = process.env.ATLAS_URL || 'https://2strongtrainers-art.github.io/terrain-environmental-gis/atlas/';
 const OUT_DIR = path.join(process.cwd(), 'atlas-link-audit');
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -17,60 +19,82 @@ function cleanUrl(raw) {
 
 async function collectAtlasRecords(browser) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
-  const page = await context.newPage();
-  const response = await page.goto(ATLAS_URL, { waitUntil: 'networkidle', timeout: 60000 });
-  if (!response || response.status() !== 200) throw new Error(`Atlas page HTTP ${response ? response.status() : 'no response'}`);
-  await page.waitForFunction(() => {
-    const raw = document.querySelector('#statIndexed')?.textContent || '';
-    const count = Number(raw.replace(/[^0-9]/g, ''));
-    return Number.isInteger(count) && count >= 1800;
-  }, null, { timeout: 30000 });
-  const publishedCount = Number((await page.locator('#statIndexed').innerText()).replace(/[^0-9]/g, ''));
-  // Data completeness is checked against the live Atlas UI, not a stale 2026 snapshot.
-  if (!Number.isInteger(publishedCount) || publishedCount < 1800) throw new Error('Published Atlas tool count is invalid');
-  await page.locator('.navlinks button[data-view="library"]').click();
-  await page.locator('#clearFilters').click();
-  await page.waitForTimeout(120);
+  try {
+    const page = await context.newPage();
+    const response = await page.goto(ATLAS_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    if (response?.status() !== 200) throw new Error('Atlas page HTTP ' + (response?.status() ?? 'no response'));
 
-  const records = new Map();
-  let lastPage = 0;
-  while (true) {
-    await page.waitForSelector('#toolGrid .tool');
-    const pageItems = await page.locator('#toolGrid .tool').evaluateAll(cards => cards.map(card => {
-      const link = [...card.querySelectorAll('a[href]')].find(a => /visit/i.test(a.textContent || ''));
-      return {
-        name: (card.querySelector('h3')?.textContent || '').trim(),
-        url: link?.href || ''
-      };
-    }));
-
-    for (const item of pageItems) {
-      const url = cleanUrl(item.url);
-      if (url && !records.has(url)) records.set(url, { name: item.name || new URL(url).hostname, url });
+    // The statistic lives inside the collapsed About Atlas guide.
+    const countHandle = await page.waitForFunction(() => {
+      const text = document.querySelector('#statIndexed')?.textContent?.trim() || '';
+      if (!window.Atlas || !/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(text)) return false;
+      return Number(text.replaceAll(',', '')) || false;
+    }, null, { timeout: 30000 });
+    const publishedCount = await countHandle.jsonValue();
+    await countHandle.dispose();
+    if (!Number.isSafeInteger(publishedCount) || publishedCount < 1800) {
+      throw new Error('Published Atlas tool count is invalid: ' + publishedCount);
     }
 
-    const paginationText = await page.locator('#pagination').innerText();
-    const match = paginationText.match(/Page\s+(\d+)\s+of\s+(\d+)/i);
-    const current = match ? Number(match[1]) : lastPage + 1;
-    const totalPages = match ? Number(match[2]) : null;
-    console.log(`Collected Atlas page ${current}${totalPages ? `/${totalPages}` : ''}; unique URLs=${records.size}`);
-    if (current <= lastPage) throw new Error(`Pagination did not advance (still page ${current})`);
-    lastPage = current;
+    await page.locator('.navlinks button[data-view="library"]').click();
+    await page.locator('#clearFilters').click();
+    const libraryCount = (await page.locator('#resultCount').textContent()).trim().match(/^([\d,]+) results$/);
+    if (!libraryCount || Number(libraryCount[1].replaceAll(',', '')) !== publishedCount) {
+      throw new Error('Unfiltered Library count does not match the published Atlas count');
+    }
 
-    const next = page.locator('#pagination button:has-text("Next")');
-    if (!(await next.count()) || !(await next.isEnabled())) break;
-    await next.click();
-    await page.waitForFunction(prev => {
-      const text = document.querySelector('#pagination')?.textContent || '';
-      const m = text.match(/Page\s+(\d+)\s+of\s+(\d+)/i);
-      return m && Number(m[1]) > prev;
-    }, current, { timeout: 5000 });
+    const cards = page.locator('#toolGrid .tool');
+    const pagination = page.locator('#pagination');
+    const next = pagination.getByRole('button', { name: 'Next →', exact: true });
+    const records = new Map();
+    let unavailableCards = 0;
+    let lastPage = 0;
+    while (true) {
+      await cards.first().waitFor();
+      const items = await cards.evaluateAll(elements => elements.map(card => ({
+        name: (card.querySelector('h3')?.textContent || '').trim(),
+        url: card.querySelector('a[data-tool-visit][href]')?.href || '',
+        unavailable: Boolean(card.querySelector('.toolactions [aria-disabled="true"]'))
+      })));
+
+      for (const [index, item] of items.entries()) {
+        let rawUrl = item.url;
+        // Dead and parked cards suppress Visit, but Details retains the public URL.
+        if (!rawUrl && item.unavailable) {
+          await cards.nth(index).getByRole('button', { name: 'Details', exact: true }).click();
+          rawUrl = await page.locator('#detailModal.open .detailgrid dt')
+            .filter({ hasText: /^Website$/ })
+            .locator('xpath=following-sibling::dd[1]').textContent();
+          await page.locator('#modalClose').click();
+          unavailableCards++;
+        }
+        const url = cleanUrl(rawUrl);
+        if (!url) throw new Error('Missing or invalid Atlas URL: ' + item.name);
+        if (records.has(url)) throw new Error('Duplicate Atlas URL for: ' + item.name);
+        records.set(url, { name: item.name || new URL(url).hostname, url });
+      }
+
+      const match = (await pagination.textContent()).match(/Page\s+(\d+)\s+of\s+(\d+)/i);
+      const current = match ? Number(match[1]) : 1;
+      const totalPages = match ? Number(match[2]) : 1;
+      if (current !== lastPage + 1) throw new Error('Unexpected Atlas page number: ' + current);
+      console.log('Collected Atlas page ' + current + '/' + totalPages + '; unique URLs=' + records.size);
+      lastPage = current;
+      if (current === totalPages) break;
+      await next.click();
+      await page.waitForFunction(expected => {
+        const text = document.querySelector('#pagination')?.textContent || '';
+        return Number(text.match(/Page\s+(\d+)\s+of\s+(\d+)/i)?.[1]) === expected;
+      }, current + 1, { timeout: 5000 });
+    }
+
+    if (records.size !== publishedCount) {
+      throw new Error('Atlas UI reports ' + publishedCount + ' records; collected ' + records.size + ' unique URLs');
+    }
+    return { records: [...records.values()], unavailableCards };
+  } finally {
+    await context.close();
   }
-
-  await context.close();
-  const out = [...records.values()];
-  if (out.length !== publishedCount) throw new Error(`Atlas UI claims ${publishedCount} unique tools, but ${out.length} unique URLs were collected`);
-  return out;
 }
 
 const PARKED_PATTERNS = [
@@ -154,8 +178,13 @@ async function auditOne(context, item) {
 async function main() {
   const browser = await chromium.launch({ headless: true });
   try {
-    const records = await collectAtlasRecords(browser);
-    console.log(`Atlas records collected from live UI: ${records.length}`);
+    const { records, unavailableCards } = await collectAtlasRecords(browser);
+    const inventory = { total: records.length, unavailableCards };
+    console.log('ATLAS_INVENTORY ' + JSON.stringify(inventory));
+    if (INVENTORY_ONLY) {
+      fs.writeFileSync(path.join(OUT_DIR, 'summary.json'), JSON.stringify({ ...inventory, mode: 'inventory' }, null, 2));
+      return;
+    }
 
     const context = await browser.newContext({
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140 Safari/537.36 AtlasLinkAudit/1.1',
@@ -190,13 +219,13 @@ async function main() {
     const report = {
       generatedAt: new Date().toISOString(),
       auditMethod: 'Live Atlas UI inventory + Chromium render audit; images/media/fonts blocked; 12s navigation timeout; redirects followed; 16 concurrent pages',
-      total: results.length,
+      ...inventory,
       liveVerified: live,
       counts,
       results
     };
     fs.writeFileSync(path.join(OUT_DIR, 'atlas-link-audit.json'), JSON.stringify(report, null, 2));
-    fs.writeFileSync(path.join(OUT_DIR, 'summary.json'), JSON.stringify({ generatedAt: report.generatedAt, total: report.total, liveVerified: live, counts }, null, 2));
+    fs.writeFileSync(path.join(OUT_DIR, 'summary.json'), JSON.stringify({ generatedAt: report.generatedAt, ...inventory, liveVerified: live, counts }, null, 2));
     fs.writeFileSync(path.join(OUT_DIR, 'needs-review.json'), JSON.stringify(results.filter(r => r.verdict !== 'live'), null, 2));
     console.log('AUDIT_SUMMARY ' + JSON.stringify({ total: report.total, liveVerified: live, counts }));
   } finally {
